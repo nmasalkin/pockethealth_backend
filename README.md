@@ -120,11 +120,11 @@ SMTP и RabbitMQ не требуют реальных учётных данны�
 
 ## Jenkins и Debian 13
 
-Jenkins работает отдельно. На агенте нужны Git, Bash, JDK 21, Docker с BuildKit и доступ
-к Maven Central и базовым образам. На VM (4 vCPU, 4 ГБ RAM) нужны Bash, `flock`, `curl`,
-Docker Engine и Compose с поддержкой `--wait`. Пользователь деплоя должен иметь доступ
-к Docker и каталогу развёртывания. Такой доступ даёт широкие права: используйте только
-доверенную ветку и проверенные изменения.
+Jenkins работает отдельно. На агенте нужны Git, Bash, JDK 21, SSH, tar и доступ
+к Maven Central. Docker на агенте не нужен. На VM (4 vCPU, 4 ГБ RAM) нужны Bash, tar,
+`flock`, `curl`, Docker Engine с BuildKit, Compose с поддержкой `--wait` и доступ к базовым
+образам. Пользователь деплоя должен иметь доступ к Docker и каталогу развёртывания.
+Такой доступ даёт широкие права: используйте только доверенную ветку и проверенные изменения.
 
 1. Заранее создайте на VM каталог развёртывания (по умолчанию `/opt/pockethealth`) и
    заполните в нём `.env` с правами 600. Не храните SSH-ключи в проекте.
@@ -141,16 +141,17 @@ Docker Engine и Compose с поддержкой `--wait`. Пользовате�
    | `PH_SSH_KEY_PATH`, `PH_KNOWN_HOSTS_PATH` | По умолчанию `/var/jenkins_home/.ssh/pockethealth_ed25519` и `/var/jenkins_home/.ssh/known_hosts` |
    | `PH_SSH_CREDENTIALS_ID`, `PH_KNOWN_HOSTS_ID` | Необязательные Jenkins Credentials: SSH Username with private key и Secret file. Для них нужны SSH Agent и Credentials Binding соответственно |
    | `PH_DEPLOY_PORT`, `PH_DEPLOY_DIR` | По умолчанию `22`, `/opt/pockethealth` |
-   | `PH_TARGET_PLATFORM` | По умолчанию `linux/amd64`, даже при сборке на ARM-агенте |
+   | `PH_TARGET_PLATFORM` | По умолчанию архитектура Docker на VM; заданное значение должно совпадать с ней |
    | `PH_AUTO_DEPLOY` | Значение `false` отключает деплой при `ACTION=AUTO` |
 
-4. Для проверки Jenkins без деплоя выберите `ACTION=BUILD`: Jenkins выполнит Checkout,
-   Build and Test и соберёт три образа с тегом `<git-sha>-<build-number>` из готовых JAR.
-   Обычный автоматический запуск (`ACTION=AUTO`) включает деплой, если не отключён;
-   `ACTION=DEPLOY` запускает его вручную. Образы передаются потоком
-   `docker save` → SSH → `docker load`, а Compose и Nginx сохраняются в `releases/<тег>`.
-   На VM образы не собираются. Пайплайн не заменяет серверный `.env` и не удаляет тома.
-   Если любой контейнер не готов или Nginx не отвечает на `/health`, сборка завершается ошибкой.
+4. Для проверки Jenkins без деплоя выберите `ACTION=BUILD`: Jenkins выполнит Checkout
+   и Maven Build and Test. Обычный автоматический запуск (`ACTION=AUTO`) включает деплой,
+   если не отключён; `ACTION=DEPLOY` запускает его вручную. Jenkins передаёт по SSH три
+   проверенных JAR, Dockerfile, Compose и конфигурацию Nginx в `releases/<тег>`.
+   Docker на VM упаковывает готовые JAR этапом `prebuilt` в образы с тегом
+   `<git-sha>-<build-number>`: Maven и тесты на VM повторно не запускаются.
+   Пайплайн не заменяет серверный `.env` и не удаляет тома. Если какой-либо контейнер
+   не готов или Nginx не отвечает на `/health`, сборка завершается ошибкой.
 5. Если обновление не прошло проверки, используйте `ACTION=ROLLBACK` для последней
    подтверждённой версии. После успешного обновления тот же режим выбирает предыдущую.
    Нужны сохранённые образы и каталог соответствующего выпуска. Структура БД и содержимое

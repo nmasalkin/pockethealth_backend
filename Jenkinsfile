@@ -48,7 +48,7 @@ pipeline {
     triggers { githubPush() }
     parameters {
         choice(name: 'ACTION', choices: ['AUTO', 'BUILD', 'DEPLOY', 'ROLLBACK'],
-            description: 'AUTO deploys by default unless PH_AUTO_DEPLOY=false. BUILD never deploys. ROLLBACK reuses saved images, not database backups.')
+            description: 'AUTO packages and deploys on the VM unless PH_AUTO_DEPLOY=false. BUILD verifies Maven only. ROLLBACK reuses saved images.')
     }
     stages {
         stage('Checkout') {
@@ -60,24 +60,23 @@ pipeline {
                 }
             }
         }
-        stage('Deploy Configuration') {
-            when { expression { shouldDeploy() } }
-            steps { script { onVm('check') } }
-        }
         stage('Build and Test') {
             when { expression { params.ACTION != 'ROLLBACK' } }
             steps { sh 'sh ./mvnw -B -ntp clean verify' }
         }
-        stage('Docker Build') {
-            when { expression { params.ACTION != 'ROLLBACK' } }
-            steps { script { runAgent('build') } }
-        }
         stage('Release') {
             when { expression { shouldDeploy() } }
             stages {
+                stage('Deploy Configuration') {
+                    steps { script { onVm('check') } }
+                }
                 stage('Transfer') {
                     when { expression { params.ACTION != 'ROLLBACK' } }
                     steps { script { onVm('transfer') } }
+                }
+                stage('Package on VM') {
+                    when { expression { params.ACTION != 'ROLLBACK' } }
+                    steps { script { onVm('package') } }
                 }
                 stage('Deploy') {
                     steps {
@@ -94,25 +93,15 @@ pipeline {
 
 def agentScript() {
     return '''#!/usr/bin/env bash
-# Runs on the Jenkins agent. The only files sent to the VM are runtime configs.
+# The Jenkins agent needs no Docker. Only tested JARs and deployment files are sent.
 set -euo pipefail
 operation=${PH_DEPLOY_OPERATION:?Missing PH_DEPLOY_OPERATION}
 
 fail() { echo "$*" >&2; exit 1; }
 release=${PH_RELEASE:?Missing PH_RELEASE}
 [[ $release =~ ^[0-9a-f]{40,64}-[0-9]+$ ]] || fail "Invalid release ID"
-platform=${PH_TARGET_PLATFORM:-linux/amd64}
-services=(core-service assistant-service notification-service)
-images=()
-for service in "${services[@]}"; do
-    image="pockethealth/$service:$release"
-    images+=("$image")
-    if [[ $operation == build ]]; then
-        docker build --platform "$platform" --target prebuilt --load \\
-            -t "$image" -f "$service/Dockerfile" .
-    fi
-done
-if [[ $operation == build ]]; then exit 0; fi
+platform=${PH_TARGET_PLATFORM:-}
+[[ -z $platform || $platform =~ ^linux/(amd64|arm64)$ ]] || fail "PH_TARGET_PLATFORM must be linux/amd64 or linux/arm64"
 
 host=${PH_DEPLOY_HOST:-10.10.10.103}
 user=${PH_DEPLOY_USER:-dev}
@@ -121,7 +110,9 @@ root=${PH_DEPLOY_DIR:-/opt/pockethealth}
 known_hosts=${PH_KNOWN_HOSTS:-${PH_KNOWN_HOSTS_PATH:-/var/jenkins_home/.ssh/known_hosts}}
 [[ $host =~ ^[[:alnum:]][[:alnum:].-]*$ && $user =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || fail "Invalid SSH destination"
 [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || fail "Invalid SSH port"
-[[ $root =~ ^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$ ]] || fail "Invalid absolute deploy path"
+# Only absolute paths with ordinary directory names; shell metacharacters are rejected.
+root_pattern='^(/[a-zA-Z0-9_-][a-zA-Z0-9_. -]*)+$'
+[[ $root =~ $root_pattern ]] || fail "Invalid absolute deploy path"
 [[ -r $known_hosts && -s $known_hosts ]] || fail "Missing known_hosts: configure PH_KNOWN_HOSTS_ID or PH_KNOWN_HOSTS_PATH"
 identity=()
 if [[ ${PH_SSH_FROM_AGENT:-false} == true ]]; then
@@ -131,8 +122,6 @@ else
     [[ -r $key && -s $key ]] || fail "Missing SSH key: configure PH_SSH_CREDENTIALS_ID or PH_SSH_KEY_PATH"
     identity=(-o IdentitiesOnly=yes -i "$key")
 fi
-if [[ $operation == check ]]; then exit 0; fi
-
 remote() {
     ssh -T -a -F /dev/null -p "$port" -o BatchMode=yes -o ConnectTimeout=15 \\
         -o ServerAliveInterval=30 -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \\
@@ -142,14 +131,21 @@ remote() {
 
 case "$operation" in
     transfer)
+        files=(.dockerignore docker-compose.yml nginx/nginx.conf)
+        for app in core-service assistant-service notification-service; do
+            files+=("$app/Dockerfile" "$app/target/$app.jar")
+        done
+        for file in "${files[@]}"; do
+            [[ -f $file && -s $file && ! -L $file ]] || fail "Missing or invalid build artifact: $file"
+        done
+
         dest="$root/releases/$release"
-        remote "test -s '$root/.env' && mkdir -p '$root/releases' && mkdir '$dest'"
-        # No archive on the small VM disk, no registry, no credentials in the tarball.
-        COPYFILE_DISABLE=1 tar -cf - docker-compose.yml nginx/nginx.conf | remote "tar -xf - -C '$dest'"
-        docker save "${images[@]}" | remote 'docker load'
+        # A failed or interrupted transfer never changes the active release.
+        remote "umask 077; test -s '$root/.env' && mkdir -p '$root/releases' && mkdir '$dest'"
+        COPYFILE_DISABLE=1 tar -cf - "${files[@]}" | remote "tar -xf - -C '$dest' && touch '$dest/.uploaded'"
         ;;
-    deploy|health|rollback)
-        remote "bash -s -- '$operation' '$root' '$release'" <<'POCKETHEALTH_REMOTE'
+    check|package|deploy|health|rollback)
+        remote "bash -s -- '$operation' '$root' '$release' '$platform'" <<'POCKETHEALTH_REMOTE'
 #!/usr/bin/env bash
 # Executed over SSH on Debian. Never source the deployment .env as shell code.
 set -euo pipefail
@@ -157,11 +153,42 @@ umask 077
 operation=$1
 root=$2
 request=$3
-cd "$root"
+requested_platform=$4
 fail() { echo "$*" >&2; exit 1; }
-[[ -s .env ]] || fail "Missing server .env"
+cd "$root" || fail "Deployment directory does not exist on the VM: $root"
+[[ -r .env && -s .env ]] || fail "Missing or unreadable server .env"
+platform() {
+    docker version --format '{{.Server.Os}}/{{.Server.Arch}}' ||
+        fail "Docker daemon is not available to the deployment user on the VM"
+}
+if [[ $operation == check ]]; then
+    [[ -w . ]] || fail "Deployment directory is not writable on the VM: $root"
+    for tool in docker tar flock curl; do
+        command -v "$tool" >/dev/null || fail "Missing on the VM: $tool"
+    done
+    native=$(platform)
+    docker compose version >/dev/null || fail "Docker Compose plugin is missing on the VM"
+    echo "PocketHealth VM ready ($native)"
+    exit 0
+fi
 exec 9>.deploy.lock
 flock -n 9 || fail "Another deployment is in progress"
+
+apps=(core-service assistant-service notification-service)
+if [[ $operation == package ]]; then
+    dest="$root/releases/$request"
+    [[ -f "$dest/.uploaded" ]] || fail "Release transfer is incomplete: $request"
+    native=$(platform)
+    arch=${requested_platform:-$native}
+    [[ $arch == "$native" ]] || fail "Target architecture $arch does not match the VM ($native)"
+    for app in "${apps[@]}"; do
+        [[ -s "$dest/$app/target/$app.jar" && -s "$dest/$app/Dockerfile" ]] ||
+            fail "Missing tested JAR or Dockerfile for $app"
+        DOCKER_BUILDKIT=1 docker build --platform "$arch" --target prebuilt --load \\
+            -t "pockethealth/$app:$request" -f "$dest/$app/Dockerfile" "$dest"
+    done
+    exit 0
+fi
 
 # The pending record survives an interrupted rollout. Keep the last known
 # good release until the separate health stage has verified its replacement.
@@ -189,13 +216,12 @@ record() {
     mv -f "$1.tmp" "$1"
 }
 
-apps=(core-service assistant-service notification-service)
 if [[ $operation != health ]]; then
     compose config --quiet
-    platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
+    native=$(platform)
     for app in "${apps[@]}"; do
         actual=$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "pockethealth/$app:$tag")
-        [[ $actual == "$platform" ]] || fail "$app: image is $actual, VM needs $platform"
+        [[ $actual == "$native" ]] || fail "$app: image is $actual, VM needs $native"
     done
     record .pending "$request $tag"
     compose up -d --no-build --wait --wait-timeout 240
