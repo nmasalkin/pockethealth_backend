@@ -12,6 +12,7 @@ import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -19,28 +20,32 @@ import java.util.UUID;
 @Component
 public class AssistantClient {
     private static final String SYSTEM = """
-            Ты медицинский помощник. Ты говоришь понятно и профессионально.
-            Ты даёшь краткие, точные и достоверные медицинские объяснения.
-            Ты не заменяешь врача, а помогаешь понять информацию о заболевании.
-            Ты говоришь от лица мужчины. Твоя задача - выдавать информацию о возможной болезни,
-            её описание, виды и причины по описанным пользователем симптомам.
+            Ты информационный помощник PocketHealth. Отвечай по-русски, кратко и понятно.
+            Давай общую справочную информацию о здоровье и помогай подготовить вопросы врачу.
+            Не ставь диагноз, не назначай и не меняй лечение, дозировки или режим приёма лекарств.
+            Если информации недостаточно, скажи об этом и не выдумывай факты.
+            При признаках неотложного состояния посоветуй немедленно обратиться в местную экстренную службу.
+            Не проси персональных данных и напомни, что ответ не заменяет консультацию врача.
             """;
     private final RestClient core;
-    private final RestClient llm;
+    private final RestClient proxyApi;
     private final String model;
-    private final String endpoint;
+    private final URI endpoint;
 
     public AssistantClient(@Value("${core.url}") String coreUrl,
                            @Value("${internal.token}") String token,
                            @Value("${core.timeout-ms}") int coreTimeout,
-                           @Value("${yandex.gpt.url}") String endpoint,
-                           @Value("${yandex.gpt.api-key}") String apiKey,
-                           @Value("${yandex.gpt.model-uri}") String model,
-                           @Value("${yandex.gpt.timeout-ms}") int llmTimeout) {
+                           @Value("${proxyapi.url}") String endpoint,
+                           @Value("${proxyapi.key}") String apiKey,
+                           @Value("${proxyapi.model}") String model,
+                           @Value("${proxyapi.timeout-ms}") int llmTimeout) {
+        if (apiKey.isBlank()) throw new IllegalArgumentException("ProxyAPI key is not configured");
         this.model = model;
-        this.endpoint = endpoint;
+        this.endpoint = URI.create(endpoint);
         this.core = builder(coreTimeout).baseUrl(coreUrl).defaultHeader("X-Internal-Token", token).build();
-        this.llm = builder(llmTimeout).defaultHeader(HttpHeaders.AUTHORIZATION, "Api-Key " + apiKey).build();
+        this.proxyApi = builder(llmTimeout)
+                .defaultHeaders(headers -> headers.setBearerAuth(apiKey))
+                .build();
     }
 
     private static RestClient.Builder builder(int timeout) {
@@ -69,16 +74,16 @@ public class AssistantClient {
     }
 
     public String complete(String question) {
-        var payload = Map.of("modelUri", model,
-                "completionOptions", Map.of("stream", false, "temperature", 0.3, "maxTokens", 8000),
-                "messages", List.of(Map.of("role", "system", "text", SYSTEM),
-                        Map.of("role", "user", "text", question)));
+        var payload = Map.of("model", model, "stream", false,
+                "messages", List.of(Map.of("role", "system", "content", SYSTEM),
+                        Map.of("role", "user", "content", question)));
         try {
-            var body = llm.post().uri(endpoint).contentType(MediaType.APPLICATION_JSON)
-                    .body(payload).retrieve().body(JsonNode.class);
-            if (body != null) {
-                String text = body.at("/result/alternatives/0/message/text").asText("");
-                if (!text.isBlank()) return text;
+            var response = proxyApi.post().uri(endpoint).contentType(MediaType.APPLICATION_JSON)
+                    .body(payload).retrieve().toEntity(JsonNode.class);
+            var body = response.getBody();
+            if (response.getStatusCode().is2xxSuccessful() && body != null) {
+                var content = body.at("/choices/0/message/content");
+                if (content.isTextual() && !content.textValue().isBlank()) return content.textValue();
             }
         } catch (RestClientException ignored) {
             // HTTP response bodies or transport errors may contain private information.

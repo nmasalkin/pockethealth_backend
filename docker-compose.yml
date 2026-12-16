@@ -84,11 +84,10 @@ services:
       <<: [*db, *identity]
       CORE_URL: ${CORE_URL:-http://core-service:8080}
       CORE_TIMEOUT_MS: ${CORE_TIMEOUT_MS:-4000}
-      YAGPT_URL: ${YAGPT_URL:-https://llm.api.cloud.yandex.net/foundationModels/v1/completion}
-      YAGPT_KEY: ${YAGPT_KEY:?Set YAGPT_KEY in .env}
-      YAGPT_FOLDER: ${YAGPT_FOLDER:-}
-      YAGPT_MODEL: ${YAGPT_MODEL:?Set YAGPT_MODEL in .env}
-      YAGPT_TIMEOUT_MS: ${YAGPT_TIMEOUT_MS:-90000}
+      PROXYAPI_URL: ${PROXYAPI_URL:-https://api.proxyapi.ru/v1/chat/completions}
+      PROXYAPI_KEY: ${PROXYAPI_KEY:?Set PROXYAPI_KEY in .env}
+      PROXYAPI_MODEL: ${PROXYAPI_MODEL:-openai/gpt-6-luna-healthcare}
+      PROXYAPI_TIMEOUT_MS: ${PROXYAPI_TIMEOUT_MS:-90000}
       JAVA_TOOL_OPTIONS: ${ASSISTANT_JVM:--Xms64m -Xmx320m -XX:ActiveProcessorCount=2}
     depends_on:
       core-service: {condition: service_healthy}
