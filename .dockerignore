@@ -1,0 +1,9 @@
+**
+!pom.xml
+!*-service/
+!*-service/pom.xml
+!*-service/src/
+!*-service/src/main/
+!*-service/src/main/**
+!*-service/target/
+!*-service/target/*-service.jar

@@ -1,45 +1,136 @@
-version: '3.8'
+name: pockethealth
+
+x-base: &base
+  restart: unless-stopped
+  stop_grace_period: 35s
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+x-db: &db
+  POSTGRES_DB: ${POSTGRES_DB:-pockethealth}
+  POSTGRES_USER: ${POSTGRES_USER:-pockethealth}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+x-broker: &broker
+  RABBITMQ_USER: ${RABBITMQ_USER:-pockethealth}
+  RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+
+x-identity: &identity
+  JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN:?Set INTERNAL_TOKEN in .env}
+  DB_POOL: ${DB_POOL:-4}
+
+x-app-health: &app-health
+  test: ["CMD", "wget", "-q", "-T", "4", "-O", "/dev/null", "http://127.0.0.1:8080/actuator/health/readiness"]
+  interval: 10s
+  timeout: 6s
+  retries: 10
+  start_period: 50s
 
 services:
-  postgres-sql-ph:
-    image: postgres:17.3
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+  postgres:
+    <<: *base
+    image: postgres:17.6
+    mem_limit: 512m
+    environment: *db
     volumes:
       - postgres-data:/var/lib/postgresql/data
-    ports:
-      - "5434:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
-      timeout: 5s
-      retries: 10
-    restart: unless-stopped
+      timeout: 4s
+      retries: 15
 
-  ph-api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8087:8080"
+  rabbitmq:
+    <<: *base
+    image: rabbitmq:4.1.4-alpine
+    hostname: pockethealth-rabbit
+    mem_limit: 512m
     environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres-sql-ph:5432/${POSTGRES_DB}
-      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
-      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET}
-      JWT_ACCESS: ${JWT_ACCESS}
-      JWT_REFRESH: ${JWT_REFRESH}
-      MAIL_USERNAME: ${MAIL_USERNAME}
-      MAIL_PASSWORD: ${MAIL_PASSWORD}
-      YAGPT_KEY: ${YAGPT_KEY}
-      YAGPT_FOLDER: ${YAGPT_FOLDER}
-      YAGPT_MODEL: ${YAGPT_MODEL}
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-pockethealth}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD in .env}
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+S 2:2 +sbwt none +sbwtdcpu none +sbwtdio none"
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 15s
+      timeout: 8s
+      retries: 10
+      start_period: 25s
+
+  core-service:
+    <<: *base
+    image: pockethealth/core-service:${IMAGE_TAG:-local}
+    build: {context: ., dockerfile: core-service/Dockerfile}
+    mem_limit: 768m
+    environment:
+      <<: [*db, *broker, *identity]
+      JWT_ACCESS: ${JWT_ACCESS:-900000}
+      JWT_REFRESH: ${JWT_REFRESH:-2592000000}
+      JAVA_TOOL_OPTIONS: ${CORE_JVM:--Xms64m -Xmx384m -XX:ActiveProcessorCount=2}
     depends_on:
-      postgres-sql-ph:
-        condition: service_healthy
-    restart: unless-stopped
+      postgres: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck: *app-health
+
+  assistant-service:
+    <<: *base
+    image: pockethealth/assistant-service:${IMAGE_TAG:-local}
+    build: {context: ., dockerfile: assistant-service/Dockerfile}
+    mem_limit: 704m
+    environment:
+      <<: [*db, *identity]
+      CORE_URL: ${CORE_URL:-http://core-service:8080}
+      CORE_TIMEOUT_MS: ${CORE_TIMEOUT_MS:-4000}
+      YAGPT_URL: ${YAGPT_URL:-https://llm.api.cloud.yandex.net/foundationModels/v1/completion}
+      YAGPT_KEY: ${YAGPT_KEY:?Set YAGPT_KEY in .env}
+      YAGPT_FOLDER: ${YAGPT_FOLDER:-}
+      YAGPT_MODEL: ${YAGPT_MODEL:?Set YAGPT_MODEL in .env}
+      YAGPT_TIMEOUT_MS: ${YAGPT_TIMEOUT_MS:-90000}
+      JAVA_TOOL_OPTIONS: ${ASSISTANT_JVM:--Xms64m -Xmx320m -XX:ActiveProcessorCount=2}
+    depends_on:
+      core-service: {condition: service_healthy}
+    healthcheck: *app-health
+
+  notification-service:
+    <<: *base
+    image: pockethealth/notification-service:${IMAGE_TAG:-local}
+    build: {context: ., dockerfile: notification-service/Dockerfile}
+    mem_limit: 448m
+    environment:
+      <<: [*db, *broker]
+      MAIL_HOST: ${MAIL_HOST:-smtp.yandex.ru}
+      MAIL_PORT: ${MAIL_PORT:-587}
+      MAIL_USERNAME: ${MAIL_USERNAME:?Set MAIL_USERNAME in .env}
+      MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+      MAIL_AUTH: ${MAIL_AUTH:-true}
+      MAIL_STARTTLS: ${MAIL_STARTTLS:-true}
+      JAVA_TOOL_OPTIONS: ${NOTIFICATION_JVM:--Xms48m -Xmx192m -XX:ActiveProcessorCount=1}
+    depends_on:
+      core-service: {condition: service_healthy}
+      rabbitmq: {condition: service_healthy}
+    healthcheck: *app-health
+
+  nginx:
+    <<: *base
+    image: nginx:1.28.0-alpine
+    mem_limit: 64m
+    ports:
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-8087}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      core-service: {condition: service_healthy}
+      assistant-service: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "4", "-O", "/dev/null", "http://127.0.0.1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
 
 volumes:
   postgres-data:
+    name: ${POSTGRES_VOLUME:-${COMPOSE_PROJECT_NAME}_postgres-data}
+  rabbit-data:
